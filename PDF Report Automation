@@ -1,0 +1,158 @@
+// ================= CONFIG =================
+const REPORT_SHEET = "Report sheet";
+const DATA_SHEET   = "Data Sheet";
+const OUTPUT_FOLDER_ID = "1MsTKf1SJ3clB_UThzbOt7fobbIgnjBZU";
+
+const DATA_START_COL = 2;   // B
+const DATA_END_COL   = 37;  // AK (HARD STOP)
+const PDF_LINK_COL   = 37;  // AK
+const DATE_LIMIT     = new Date("2026-01-01");
+const ROWS_PER_STUDENT = 3; // B2, B3, B4 = 3 rows of data
+// ================= END CONFIG =================
+
+
+// ================= AUTO TRIGGER =================
+function onEdit(e) {
+  if (!e || !e.range) return;
+
+  const sh = e.range.getSheet();
+  if (sh.getName() !== REPORT_SHEET) return;
+
+  // Only manual ID entry (Column A)
+  if (e.range.getColumn() !== 1) return;
+
+  const startRow = e.range.getRow();
+  if (startRow <= 1) return;
+
+  const studentId = String(sh.getRange(startRow, 1).getValue()).trim();
+  if (!studentId) return;
+
+  SpreadsheetApp.flush();   // allow formulas to calculate
+  Utilities.sleep(3000);    // allow row expansion
+
+  generatePdfsForStudent(studentId, startRow);
+}
+
+
+// ================= PROCESS ALL ROWS FOR SAME ID =================
+function generatePdfsForStudent(studentId, startRow) {
+  const ss = SpreadsheetApp.getActive();
+  const reportSheet = ss.getSheetByName(REPORT_SHEET);
+  const dataSheet   = ss.getSheetByName(DATA_SHEET);
+
+  // ---------- DATA SHEET VALIDATION ----------
+  const dataLastRow = dataSheet.getLastRow();
+  if (dataLastRow < 2) return;
+
+  const dates = dataSheet.getRange(2, 1, dataLastRow - 1, 1).getValues().flat();
+  const ids   = dataSheet.getRange(2, 7, dataLastRow - 1, 1).getValues().flat();
+
+  // ---------- VALIDATION ----------
+  let isValid = false;
+  for (let i = 0; i < ids.length; i++) {
+    if (
+      String(ids[i]).trim() === studentId &&
+      dates[i] instanceof Date &&
+      dates[i] >= DATE_LIMIT
+    ) {
+      isValid = true;
+      break;
+    }
+  }
+  if (!isValid) return;
+  // ---------- END VALIDATION ----------
+
+  const colCount = DATA_END_COL - DATA_START_COL + 1;
+  const headers = reportSheet
+    .getRange(1, DATA_START_COL, 1, colCount)
+    .getValues()[0];
+
+  // ---------- COLLECT ROWS (startRow to startRow + ROWS_PER_STUDENT - 1) ----------
+  const rowsToProcess = [];
+  const endRow = startRow + ROWS_PER_STUDENT - 1;
+  
+  // Check if any row already has a PDF link
+  let alreadyProcessed = false;
+  for (let row = startRow; row <= endRow; row++) {
+    const linkCell = reportSheet.getRange(row, PDF_LINK_COL);
+    if (linkCell.getValue()) {
+      alreadyProcessed = true;
+      break;
+    }
+  }
+  
+  if (alreadyProcessed) return; // Skip if already processed
+
+  // Collect all rows (excluding the last column which is Report Link)
+  for (let row = startRow; row <= endRow; row++) {
+    const values = reportSheet
+      .getRange(row, DATA_START_COL, 1, colCount)
+      .getValues()[0];
+
+    rowsToProcess.push({ row: row, values: values });
+  }
+
+  // ---------- GENERATE ONE PDF FOR ALL ROWS ----------
+  if (rowsToProcess.length > 0) {
+    const teacherName = rowsToProcess[0].values[0] || "Teacher";
+    const pdfFile = buildPdf(headers, rowsToProcess, teacherName, studentId);
+    
+    // Add PDF link to all processed rows
+    for (let row = startRow; row <= endRow; row++) {
+      reportSheet.getRange(row, PDF_LINK_COL).setValue(pdfFile.getUrl());
+    }
+  }
+}
+
+
+// ================= PDF BUILDER =================
+function buildPdf(headers, rowsData, teacherName, studentId) {
+  const stamp = Utilities.formatDate(
+    new Date(),
+    Session.getScriptTimeZone(),
+    "yyyyMMdd_HHmmss"
+  );
+
+  const doc = DocumentApp.create(`Audit_${studentId}_TEMP`);
+  const body = doc.getBody();
+
+  body.appendParagraph("Audit Report")
+      .setHeading(DocumentApp.ParagraphHeading.TITLE);
+
+  body.appendParagraph(`Teacher: ${teacherName}`);
+  body.appendParagraph(`Student ID: ${studentId}`);
+  body.appendParagraph("");
+
+  // Create a table for each row (excluding "Report Link" which is the last header)
+  rowsData.forEach((rowData, index) => {
+    if (index > 0) {
+      body.appendParagraph(""); // spacing between tables
+      body.appendHorizontalRule(); // visual separator
+      body.appendParagraph("");
+    }
+    
+    body.appendParagraph(`Class ${index + 1}`)
+        .setHeading(DocumentApp.ParagraphHeading.HEADING2);
+    
+    const table = body.appendTable();
+    
+    // Loop through all headers EXCEPT the last one (Report Link)
+    for (let i = 0; i < headers.length - 1; i++) {
+      const r = table.appendTableRow();
+      r.appendTableCell(String(headers[i]));
+      r.appendTableCell(String(rowData.values[i] ?? ""));
+    }
+  });
+
+  doc.saveAndClose();
+
+  const pdfBlob = DriveApp.getFileById(doc.getId())
+    .getAs("application/pdf")
+    .setName(`Audit_${studentId}_${stamp}.pdf`);
+
+  const folder = DriveApp.getFolderById(OUTPUT_FOLDER_ID);
+  const file = folder.createFile(pdfBlob);
+
+  DriveApp.getFileById(doc.getId()).setTrashed(true);
+  return file;
+}
